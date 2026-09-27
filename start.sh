@@ -118,6 +118,10 @@ fi
 if [[ -n "${OVERRIDE_YARN_ENABLE:-}" ]]; then
     YARN_ENABLE="$OVERRIDE_YARN_ENABLE"
 fi
+[[ -n "${OVERRIDE_IMAGE:-}" ]] && IMAGE="$OVERRIDE_IMAGE"
+[[ -n "${OVERRIDE_KV_CACHE_DTYPE:-}" ]] && KV_CACHE_DTYPE="$OVERRIDE_KV_CACHE_DTYPE"
+[[ -n "${OVERRIDE_GPU_MEMORY_UTILIZATION:-}" ]] && GPU_MEMORY_UTILIZATION="$OVERRIDE_GPU_MEMORY_UTILIZATION"
+V030="${V030:-false}"
 SKIP_PLE_PATCH="${SKIP_PLE_PATCH:-false}"
 # FP8-dense hybrid checkpoint (NVFP4 experts + FP8 per-channel dense projections,
 # built by files/fp8dense/make_fp8_dense_checkpoint.py). Needs the vLLM overlay
@@ -150,6 +154,10 @@ if [[ -n "$MTP_DRAFT_VOCAB" && "$MTP_DRAFT_VOCAB" != /* ]]; then
 fi
 # QSA Triton launch profile: stock | gb10 | path to JSON from files/qsa_gb10/bench_qsa_kernels.py
 QSA_PROFILE="${QSA_PROFILE:-stock}"
+MTP_DISABLE_BLOCK_DROP="${MTP_DISABLE_BLOCK_DROP:-0}"
+MTP_INDEX_SHARE="${MTP_INDEX_SHARE:-false}"
+VLLM_QSA_DET_TOPK="${VLLM_QSA_DET_TOPK:-}"
+VLLM_MOE_DET_FINALIZE="${VLLM_MOE_DET_FINALIZE:-}"
 # Refuse to launch when another process already holds the GPU (both nodes).
 REQUIRE_IDLE_GPU="${REQUIRE_IDLE_GPU:-true}"
 
@@ -601,7 +609,36 @@ fi
 #     bandwidth lever in a decode step. Output-safe: a draft outside the subset
 #     is rejected at verification, never emitted. See files/patch_mtp_draft_vocab.py.
 # ---------------------------------------------------------------------------
-if $DO_LAUNCH && [[ -n "$MTP_DRAFT_VOCAB" ]]; then
+if $DO_LAUNCH && [[ "$V030" == "true" ]]; then
+    [[ "$FP8_DENSE" == "true" ]] && err "V030: FP8_DENSE is not supported on the vLLM 0.30 lane."
+    [[ "$QSA_PROFILE" == "stock" ]] || err "V030: QSA_PROFILE=$QSA_PROFILE is not supported on the vLLM 0.30 lane."
+    if [[ "$KV_CACHE_DTYPE" == fp8* ]]; then
+        mkdir -p "$SCRIPT_DIR/files/v030_fp8kv/orig/ops"
+        extract_from_image "$VLLM_PKG/models/qwen4_exp/nvidia/qsa.py" "$SCRIPT_DIR/files/v030_fp8kv/orig/qsa.py"
+        extract_from_image "$VLLM_PKG/models/qwen4_exp/nvidia/ops/qsa.py" "$SCRIPT_DIR/files/v030_fp8kv/orig/ops/qsa.py"
+        python3 "$SCRIPT_DIR/files/patch_qsa_fp8_kv_v030.py" || err "patch_qsa_fp8_kv_v030.py failed"
+        cp "$SCRIPT_DIR/files/v030_fp8kv/qsa.py" "$SCRIPT_DIR/files/v030_fp8kv/qsa_nvidia_v030.py"
+        cp "$SCRIPT_DIR/files/v030_fp8kv/ops/qsa.py" "$SCRIPT_DIR/files/v030_fp8kv/qsa_ops_v030.py"
+        add_overlay "$SCRIPT_DIR/files/v030_fp8kv/qsa_nvidia_v030.py" "$VLLM_PKG/models/qwen4_exp/nvidia/qsa.py"
+        add_overlay "$SCRIPT_DIR/files/v030_fp8kv/qsa_ops_v030.py" "$VLLM_PKG/models/qwen4_exp/nvidia/ops/qsa.py"
+    fi
+    [[ "$VLLM_QSA_DET_TOPK" == "1" || "$VLLM_MOE_DET_FINALIZE" == "1" ]] && err "V030: the determinism knobs are not ported to vLLM 0.30."
+    OVERLAY_ENV+=("-e VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/tmp/fi_autotune")
+    OVERLAY_ENV+=("-e VLLM_USE_BREAKABLE_CUDAGRAPH=${V030_BREAKABLE_CUDAGRAPH:-0}")
+fi
+if $DO_LAUNCH && [[ -n "$MTP_DRAFT_VOCAB" && "$V030" == "true" ]]; then
+    info "=== Step 4e: MTP reduced draft vocabulary (vLLM 0.30) ==="
+    [[ "$MTP_NUM_SPECULATIVE_TOKENS" == "0" ]] && err "MTP_DRAFT_VOCAB is set but MTP_NUM_SPECULATIVE_TOKENS=0 - nothing drafts."
+    [[ -f "$MTP_DRAFT_VOCAB" ]] || err "MTP_DRAFT_VOCAB file not found: $MTP_DRAFT_VOCAB"
+    extract_from_image "$VLLM_PKG/models/qwen4_exp/nvidia/mtp.py" \
+                       "$SCRIPT_DIR/files/mtp_v030_patched.py.orig"
+    python3 "$SCRIPT_DIR/files/patch_mtp_draft_vocab_v030.py" || err "patch_mtp_draft_vocab_v030.py failed"
+    add_overlay "$SCRIPT_DIR/files/mtp_v030_patched.py" \
+                "$VLLM_PKG/models/qwen4_exp/nvidia/mtp.py"
+    add_overlay "$MTP_DRAFT_VOCAB" "/etc/vllm-draft-vocab.txt"
+    OVERLAY_ENV+=("-e VLLM_MTP_DRAFT_VOCAB=/etc/vllm-draft-vocab.txt")
+    ok "Draft vocab: $(wc -l < "$MTP_DRAFT_VOCAB") ids from $MTP_DRAFT_VOCAB"
+elif $DO_LAUNCH && [[ -n "$MTP_DRAFT_VOCAB" ]]; then
     info "=== Step 4e: MTP reduced draft vocabulary ==="
     if [[ "$MTP_NUM_SPECULATIVE_TOKENS" == "0" ]]; then
         err "MTP_DRAFT_VOCAB is set but MTP_NUM_SPECULATIVE_TOKENS=0 - nothing drafts."
@@ -631,7 +668,7 @@ fi
 #     read an FP8-e4m3 cache with per-tensor scales applied after the dots.
 #     A capacity trade, not a free win - see the README before enabling.
 # ---------------------------------------------------------------------------
-if $DO_LAUNCH && [[ "$KV_CACHE_DTYPE" == fp8* ]]; then
+if $DO_LAUNCH && [[ "$KV_CACHE_DTYPE" == fp8* && "$V030" != "true" ]]; then
     info "=== Step 4f: FP8 KV cache patch ($KV_CACHE_DTYPE) ==="
     if [[ "$QSA_PROFILE" != "stock" ]]; then
         err "KV_CACHE_DTYPE=$KV_CACHE_DTYPE and QSA_PROFILE=$QSA_PROFILE both overlay ops/qsa.py - pick one."
@@ -658,7 +695,7 @@ fi
 #     bind-mount a config.json carrying both names (what the known-good
 #     local-inference-lab checkpoint ships) — the HF cache is left untouched.
 # ---------------------------------------------------------------------------
-if $DO_LAUNCH && [[ -n "${SNAPSHOT_SHA:-}" ]]; then
+if $DO_LAUNCH && [[ -n "${SNAPSHOT_SHA:-}" && "$V030" != "true" ]]; then
     info "=== Step 4g: MTP layer-index alias ==="
     CONTAINER_SNAPSHOT="/root/.cache/huggingface/hub/models--${ORG}--${NAME}/snapshots/${SNAPSHOT_SHA}"
     rm -f "$SCRIPT_DIR/files/config_patched.json" \
@@ -703,6 +740,44 @@ if $DO_LAUNCH && [[ -n "${SNAPSHOT_SHA:-}" ]]; then
        are NVFP4."
         fi
         ok "MTP experts quantization: ${MTP_ALGO:-unquantized} (supported)"
+    fi
+fi
+
+if $DO_LAUNCH && [[ "$MTP_DISABLE_BLOCK_DROP" == "1" && "$MTP_NUM_SPECULATIVE_TOKENS" -gt 0 && "$V030" != "true" ]]; then
+    info "=== Step 4h: vllm#53388 block-drop backport ==="
+    BD="$SCRIPT_DIR/files/block_drop"
+    for f in $(python3 "$SCRIPT_DIR/files/patch_block_drop.py" --list); do
+        mkdir -p "$(dirname "$BD/orig/$f")"
+        extract_from_image "$VLLM_PKG/$f" "$BD/orig/$f"
+    done
+    python3 "$SCRIPT_DIR/files/patch_block_drop.py" || err "patch_block_drop.py failed"
+    for f in config/speculative.py v1/core/kv_cache_utils.py v1/core/sched/scheduler.py; do
+        [[ -f "$BD/$f" ]] && add_overlay "$BD/$f" "$VLLM_PKG/$f"
+    done
+fi
+if $DO_LAUNCH && [[ "$VLLM_QSA_DET_TOPK" == "1" || "$VLLM_MOE_DET_FINALIZE" == "1" ]]; then
+    info "=== Step 4i: reproducible greedy decoding ==="
+    if [[ "$KV_CACHE_DTYPE" != fp8* ]]; then
+        [[ "$QSA_PROFILE" == "stock" ]] || err "VLLM_QSA_DET_TOPK and QSA_PROFILE=$QSA_PROFILE both overlay ops/qsa.py - pick one."
+        extract_from_image "$VLLM_PKG/models/qwen3_8_flash_next/nvidia/ops/qsa.py" \
+                           "$SCRIPT_DIR/files/qsa_ops_patched.py.orig"
+        extract_from_image "$VLLM_PKG/models/qwen3_8_flash_next/nvidia/qsa.py" \
+                           "$SCRIPT_DIR/files/qsa_nvidia_patched.py.orig"
+        python3 "$SCRIPT_DIR/files/patch_qsa_fp8_kv.py"
+        add_overlay "$SCRIPT_DIR/files/qsa_ops_patched.py" \
+                    "$VLLM_PKG/models/qwen3_8_flash_next/nvidia/ops/qsa.py"
+        add_overlay "$SCRIPT_DIR/files/qsa_nvidia_patched.py" \
+                    "$VLLM_PKG/models/qwen3_8_flash_next/nvidia/qsa.py"
+    fi
+    MOE_CUTLASS="model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py"
+    mkdir -p "$SCRIPT_DIR/files/determinism/orig"
+    extract_from_image "$VLLM_PKG/$MOE_CUTLASS" "$SCRIPT_DIR/files/determinism/orig/flashinfer_cutlass_moe.py"
+    python3 "$SCRIPT_DIR/files/patch_determinism.py" || err "patch_determinism.py failed"
+    add_overlay "$SCRIPT_DIR/files/determinism/flashinfer_cutlass_moe.py" "$VLLM_PKG/$MOE_CUTLASS"
+    [[ "$VLLM_QSA_DET_TOPK" == "1" ]] && OVERLAY_ENV+=("-e VLLM_QSA_DET_TOPK=1")
+    if [[ "$VLLM_MOE_DET_FINALIZE" == "1" ]]; then
+        OVERLAY_ENV+=("-e VLLM_MOE_DET_FINALIZE=1" "-e VLLM_FLASHINFER_MOE_FUSED_FINALIZE=0")
+        OVERLAY_ENV+=("-e VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/root/.cache/vllm/flashinfer_autotune_cache_unfused")
     fi
 fi
 
@@ -777,6 +852,9 @@ if $DO_LAUNCH; then
     WORKER_MODELOPT_MOUNT=""
     MODEL_OPT_PKG="$VLLM_PKG/model_executor/layers/quantization/modelopt.py"
 
+    if [[ "$V030" == "true" ]]; then
+    info "=== Step 6b: MXFP8 kernel-fallback patch skipped (vLLM 0.30) ==="
+    else
     info "=== Step 6b: Prepare MXFP8 kernel-fallback patch ==="
     if [[ ! -f "$MODELOPT_ORIG" ]]; then
         info "Extracting modelopt.py from image..."
@@ -793,6 +871,7 @@ if $DO_LAUNCH; then
     ok "MXFP8 fallback patch ready: $PATCHED_MODELOPT"
     HEAD_MODELOPT_MOUNT="-v $PATCHED_MODELOPT:$MODEL_OPT_PKG:ro"
     WORKER_MODELOPT_MOUNT="-v ${WORKER_PERSIST_DIR}/modelopt_patched.py:$MODEL_OPT_PKG:ro"
+    fi
 
     # ---------------------------------------------------------------------------
     # 7. Build vLLM args (shared between head and worker)
@@ -800,6 +879,7 @@ if $DO_LAUNCH; then
     info "=== Step 7: Launch vLLM ==="
 
     VLLM_ARGS=()
+    VLLM_ARGS+=("--enable-prompt-tokens-details")
     VLLM_ARGS+=("--served-model-name" "$SERVED_MODEL_NAME")
     VLLM_ARGS+=("--tensor-parallel-size" "$TENSOR_PARALLEL_SIZE")
     VLLM_ARGS+=("--gpu-memory-utilization" "$GPU_MEMORY_UTILIZATION")
@@ -827,13 +907,16 @@ if $DO_LAUNCH; then
 
     # JSON args: use printf to build properly quoted strings for the heredoc
     if [[ "$MTP_NUM_SPECULATIVE_TOKENS" -gt 0 ]]; then
+        _SPEC_EXTRA=""
+        [[ "$MTP_DISABLE_BLOCK_DROP" == "1" ]] && _SPEC_EXTRA+=',"disable_eagle_block_drop":true'
+        [[ "$MTP_INDEX_SHARE" == "true" ]] && _SPEC_EXTRA+=',"index_share_for_mtp_iteration":true'
         if [[ -n "$MTP_DRAFT_VOCAB" ]]; then
             # get_top_tokens (added by patch_mtp_draft_vocab.py) is only reached
             # through this flag; it also cuts the draft all-gather from
             # O(vocab_size) to O(2*tp_size) per token.
-            VLLM_ARGS+=("--speculative-config" "$(printf "'{\"method\":\"mtp\",\"num_speculative_tokens\":%s,\"use_local_argmax_reduction\":true}'" "$MTP_NUM_SPECULATIVE_TOKENS")")
+            VLLM_ARGS+=("--speculative-config" "$(printf "'{\"method\":\"mtp\",\"num_speculative_tokens\":%s,\"use_local_argmax_reduction\":true%s}'" "$MTP_NUM_SPECULATIVE_TOKENS" "$_SPEC_EXTRA")")
         else
-            VLLM_ARGS+=("--speculative-config" "$(printf "'{\"method\":\"mtp\",\"num_speculative_tokens\":%s}'" "$MTP_NUM_SPECULATIVE_TOKENS")")
+            VLLM_ARGS+=("--speculative-config" "$(printf "'{\"method\":\"mtp\",\"num_speculative_tokens\":%s%s}'" "$MTP_NUM_SPECULATIVE_TOKENS" "$_SPEC_EXTRA")")
         fi
     fi
 
@@ -846,6 +929,7 @@ if $DO_LAUNCH; then
     # setattr'd onto the parent and NEVER reaches text_config -- i.e. YaRN was
     # silently a no-op. Everything the model reads lives under text_config, so
     # nest both the rope override and the PLE dtype there.
+    [[ "$V030" == "true" ]] && PLE_EMBEDDING_DTYPE=""
     HF_OVERRIDES_JSON=$(
         PLE_DTYPE="$PLE_EMBEDDING_DTYPE" \
         YARN="$YARN_ENABLE" YARN_FACTOR="${YARN_FACTOR:-}" \

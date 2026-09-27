@@ -16,7 +16,7 @@ Based on [getrefined/Qwen3.8-Flash-Next-NVFP4-vLLM-DGX-Spark](https://github.com
 
 All numbers in **KV cache budget** and **Default runtime** below were read from the running
 server (`docker logs vllm-fn`, `docker inspect vllm-fn`) — they are measurements, not estimates.
-That container runs `GPU_MEMORY_UTILIZATION=0.835`, i.e. the value `.env` / `.env.sample` ship today.
+That container runs `GPU_MEMORY_UTILIZATION=0.835`, the value `.env.sample` shipped until 2026-09-26 (now 0.80, see CHANGELOG).
 
 ## Prerequisites
 
@@ -62,6 +62,34 @@ docker logs vllm-fn 2>&1 | grep -E "Available KV cache memory|GPU KV cache size"
 | `--nfs` | Distribute weights over NFS instead of rsync (see [below](#nfs-weight-sharing-optional)) |
 | `--no-nfs` | Force rsync distribution even if `NFS_SHARE=true` in `.env` |
 | `ABLIT=1` | Env/`.env` flag: serve the gated Keys house QSA L3–47 checkpoint (see [Abliterated checkpoint](#abliterated-checkpoint-ablit)) |
+
+## vLLM 0.30 lane (optional)
+
+`./start-v030.sh` runs the same two-node launch on stock `vllm/vllm-openai:v0.30.0`.
+Both nodes need the image. The worker has no internet here, so copy the image
+over the CX7 link: `docker save vllm/vllm-openai:v0.30.0 | ssh <worker> docker load`.
+
+```bash
+docker pull vllm/vllm-openai:v0.30.0
+./stop.sh
+./start-v030.sh --launch
+```
+
+- **Decode at or above the day-0 lane** (prose 60.0 vs 56.3 tok/s at 1
+  stream, code 441 vs 422 at 8), **2x faster multi-turn TTFT** (0.28-0.40 s vs
+  0.63 s), and the #62 first-repeat miss is fixed. See CHANGELOG 2026-09-25.
+- **Breakable CUDA graphs off.** vLLM 0.30 turns `VLLM_USE_BREAKABLE_CUDAGRAPH`
+  on for this model; on GB10 that made decode vary 10-18% between identical
+  runs and lose 13-19% at S>=2. The lane sets it to 0
+  (`V030_BREAKABLE_CUDAGRAPH=1` restores the upstream default).
+- **BF16 KV by default** (1.52M tokens at GMU 0.80, 5.8x a 262k request).
+  `OVERRIDE_KV_CACHE_DTYPE=fp8 ./start-v030.sh --launch` gives 2.64M tokens
+  through a backport of vllm#55557 (`files/patch_qsa_fp8_kv_v030.py`, delete it
+  once the image is vLLM 0.31+), at about 5% slower decode.
+- **Overlays:** the reduced draft vocabulary
+  (`files/patch_mtp_draft_vocab_v030.py`), plus the FP8 backport when enabled.
+- **Not supported on this lane**: `FP8_DENSE`, `QSA_PROFILE`, the
+  determinism knobs.
 
 ## Official FP8 checkpoint (optional)
 
@@ -188,7 +216,7 @@ every measurement in this README.
 | `MAX_MODEL_LEN` | `1000000` | `1000000` | Context length (262144 = native, no YaRN) |
 | `YARN_ENABLE` | `true` | `true` | Extend context via YaRN rope scaling — **auto force-disabled when `MAX_MODEL_LEN` ≤ 262144** |
 | `YARN_FACTOR` | `4.0` | `4.0` | 262144 × 4.0 ≈ 1M |
-| `GPU_MEMORY_UTILIZATION` | `0.835` | `0.835` | Fraction of the 121.69 GiB budgeted by vLLM (see [KV cache budget](#kv-cache-budget)) |
+| `GPU_MEMORY_UTILIZATION` | `0.80` | `0.835` | Fraction of the 121.69 GiB budgeted by vLLM (see [KV cache budget](#kv-cache-budget)) |
 | `MAX_NUM_SEQS` | `8` | `8` | Max concurrent sequences |
 | `MAX_NUM_BATCHED_TOKENS` | `8192` | `8192` | Prefill chunk / cudagraph ceiling |
 | `PORT` | `8888` | `8888` | API server port (`--network host`) |
@@ -196,6 +224,9 @@ every measurement in this README.
 | `TENSOR_PARALLEL_SIZE` | `2` | `2` | 1 GB10 per node × 2 nodes |
 | `ENABLE_EXPERT_PARALLEL` | `true` | `true` | EP for the NVFP4 experts (required) |
 | `MTP_NUM_SPECULATIVE_TOKENS` | `3` | `3` | MTP draft tokens (`0` = disable) |
+| `MTP_DISABLE_BLOCK_DROP` | `1` | *(new)* | Keep the last prefix-cache block per turn (vllm#53388 backport). Fixes the zero-hit second turn (#62): turn 1 TTFT 3.25 → 0.63 s on 9.5k (median of 3). See CHANGELOG 2026-09-25 |
+| `MTP_INDEX_SHARE` | `true` | *(new)* | Reuse the QSA top-k across MTP draft steps. Code decode +6% (S=1) to +27% (S=8), prose within noise |
+| `VLLM_QSA_DET_TOPK` / `VLLM_MOE_DET_FINALIZE` | unset | *(new)* | `1` + `1` = bit-identical greedy output across TP2+EP; about −4% prose decode and prefill |
 | `PLE_OFFLOAD` | `false` | `false` | `true` → CPU-RAM offload of the 51 GB PLE table (**see gotcha**) |
 | `IMAGE` | `vllm/vllm-openai:qwen38-flash-next` | same | Day-0 image |
 | `VLLM_ALLOW_LONG_MAX_MODEL_LEN` | `1` | `1` | Required when `MAX_MODEL_LEN` > 262144 |

@@ -359,6 +359,12 @@ SNAPSHOT_SHA=$(basename "${PLE_CONFIG_DIR%/}")
 # WORKER_HF_HOME overrides it outright.
 REMOTE_HOME=$(ssh_worker "echo \"\$HOME\"")
 [[ -n "$REMOTE_HOME" ]] || err "Could not resolve \$HOME on worker ($WORKER_IP). Check SSH / WORKER_USER."
+# LOCAL PATCH (reboot survival): the worker's PLE/modelopt/overlay files used to
+# land in /tmp, which every reboot wipes. yp-autostart's `docker start vllm-fn`
+# then fails because the container's bind-mount sources are gone. $HOME survives
+# a reboot, so ship them there instead; docker still bind-mounts by absolute path.
+WORKER_PERSIST_DIR="${REMOTE_HOME}/.cache/qwen38fn-worker"
+ssh_worker "mkdir -p '${WORKER_PERSIST_DIR}/vllm-overlay'"
 if [[ -n "${WORKER_HF_HOME:-}" ]]; then
     REMOTE_HF="$WORKER_HF_HOME"
 elif [[ "$HF_CACHE_DIR" == "$HOME" || "$HF_CACHE_DIR" == "$HOME/"* ]]; then
@@ -754,7 +760,7 @@ if $DO_LAUNCH; then
 
     ok "PLE patch ready: $PATCHED_PLE"
     HEAD_PLE_MOUNT="-v $PATCHED_PLE:/usr/local/lib/python3.12/dist-packages/vllm/models/qwen3_8_flash_next/nvidia/ple_layer.py:ro"
-    WORKER_PLE_MOUNT="-v /tmp/ple_layer_patched.py:/usr/local/lib/python3.12/dist-packages/vllm/models/qwen3_8_flash_next/nvidia/ple_layer.py:ro"
+    WORKER_PLE_MOUNT="-v ${WORKER_PERSIST_DIR}/ple_layer_patched.py:/usr/local/lib/python3.12/dist-packages/vllm/models/qwen3_8_flash_next/nvidia/ple_layer.py:ro"
     fi
 
     # ---------------------------------------------------------------------------
@@ -786,7 +792,7 @@ if $DO_LAUNCH; then
     python3 "$SCRIPT_DIR/files/patch_modelopt_fp8_block_moe.py"
     ok "MXFP8 fallback patch ready: $PATCHED_MODELOPT"
     HEAD_MODELOPT_MOUNT="-v $PATCHED_MODELOPT:$MODEL_OPT_PKG:ro"
-    WORKER_MODELOPT_MOUNT="-v /tmp/modelopt_patched.py:$MODEL_OPT_PKG:ro"
+    WORKER_MODELOPT_MOUNT="-v ${WORKER_PERSIST_DIR}/modelopt_patched.py:$MODEL_OPT_PKG:ro"
 
     # ---------------------------------------------------------------------------
     # 7. Build vLLM args (shared between head and worker)
@@ -870,6 +876,13 @@ print(json.dumps({"text_config": tc}, separators=(",", ":")) if tc else "")
     # values already carry their own single quotes (see printf above).
     VLLM_ARGS_STR="${VLLM_ARGS[*]}"
     OVERLAY_ENV_STR="${OVERLAY_ENV[*]:-}"
+    # EXTRA_DOCKER_ARGS is only ever appended to the DOCKER_ARGS array below, which
+    # no launch path consumes — the head and worker both run from the heredocs at
+    # the bottom of this file. Fold it into OVERLAY_ENV_STR, which they do expand,
+    # so the .env slot actually reaches both containers.
+    if [[ -n "$EXTRA_DOCKER_ARGS" ]]; then
+        OVERLAY_ENV_STR="${OVERLAY_ENV_STR} ${EXTRA_DOCKER_ARGS}"
+    fi
 
     # Build docker run args (base, without node-specific VLLM_HOST_IP)
     DOCKER_ARGS=()
@@ -970,22 +983,22 @@ print(json.dumps({"text_config": tc}, separators=(",", ":")) if tc else "")
     # Worker can't mount head's filesystem — copy the patched file over
     if [[ -n "$WORKER_PLE_MOUNT" ]]; then
         info "  Copying PLE patch to worker..."
-        PLE_DEST="/tmp/ple_layer_patched.py"
+        PLE_DEST="${WORKER_PERSIST_DIR}/ple_layer_patched.py"
         scp -q "$PATCHED_PLE" "${WORKER_USER:+${WORKER_USER}@}${WORKER_IP}:${PLE_DEST}"
     fi
     if [[ -n "$WORKER_MODELOPT_MOUNT" ]]; then
         info "  Copying MXFP8 fallback patch to worker..."
-        scp -q "$PATCHED_MODELOPT" "${WORKER_USER:+${WORKER_USER}@}${WORKER_IP}:/tmp/modelopt_patched.py"
+        scp -q "$PATCHED_MODELOPT" "${WORKER_USER:+${WORKER_USER}@}${WORKER_IP}:${WORKER_PERSIST_DIR}/modelopt_patched.py"
     fi
-    # Overlay files likewise: copy to /tmp/vllm-overlay on the worker
+    # Overlay files likewise: copy to the persistent overlay dir on the worker
+    # (mkdir'd alongside WORKER_PERSIST_DIR above)
     WORKER_OVERLAY_MOUNTS=""
     if [[ ${#OVERLAY_FILES[@]} -gt 0 ]]; then
         info "  Copying ${#OVERLAY_FILES[@]} overlay file(s) to worker..."
-        ssh_worker "mkdir -p /tmp/vllm-overlay"
         for entry in "${OVERLAY_FILES[@]}"; do
             host_file="${entry%%|*}"; container_path="${entry##*|}"
-            scp -q "$host_file" "${WORKER_USER:+${WORKER_USER}@}${WORKER_IP}:/tmp/vllm-overlay/$(basename "$host_file")"
-            WORKER_OVERLAY_MOUNTS+=" -v /tmp/vllm-overlay/$(basename "$host_file"):$container_path:ro"
+            scp -q "$host_file" "${WORKER_USER:+${WORKER_USER}@}${WORKER_IP}:${WORKER_PERSIST_DIR}/vllm-overlay/$(basename "$host_file")"
+            WORKER_OVERLAY_MOUNTS+=" -v ${WORKER_PERSIST_DIR}/vllm-overlay/$(basename "$host_file"):$container_path:ro"
         done
     fi
     HEAD_OVERLAY_MOUNTS="${OVERLAY_MOUNTS[*]:-}"

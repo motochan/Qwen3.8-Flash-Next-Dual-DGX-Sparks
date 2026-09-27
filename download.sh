@@ -196,15 +196,18 @@ cli_download_or_die() {
         HF_HOME="$HF_CACHE_DIR" HF_HUB_CACHE="$HUB_PATH" \
             uvx hf download "$MODEL_ID" --cache-dir "$HUB_PATH" 2>&1 | tee "$log"
         rc=${PIPESTATUS[0]}
-    elif command -v huggingface-cli &>/dev/null; then
-        info "Using huggingface-cli..."
-        HF_HOME="$HF_CACHE_DIR" HF_HUB_CACHE="$HUB_PATH" \
-            huggingface-cli download "$MODEL_ID" --cache-dir "$HUB_PATH" 2>&1 | tee "$log"
-        rc=${PIPESTATUS[0]}
     elif command -v hf &>/dev/null; then
         info "Using hf CLI..."
         HF_HOME="$HF_CACHE_DIR" HF_HUB_CACHE="$HUB_PATH" \
             hf download "$MODEL_ID" --cache-dir "$HUB_PATH" 2>&1 | tee "$log"
+        rc=${PIPESTATUS[0]}
+    elif command -v huggingface-cli &>/dev/null; then
+        # huggingface_hub >= 1.x ships huggingface-cli as a stub: it prints a
+        # deprecation notice and exits non-zero WITHOUT downloading, so it must
+        # be tried only after `hf`. (local fix, not upstream)
+        info "Using huggingface-cli..."
+        HF_HOME="$HF_CACHE_DIR" HF_HUB_CACHE="$HUB_PATH" \
+            huggingface-cli download "$MODEL_ID" --cache-dir "$HUB_PATH" 2>&1 | tee "$log"
         rc=${PIPESTATUS[0]}
     else
         set -e

@@ -818,6 +818,102 @@ full-vocabulary argmax restricted to the draft set — run it after touching the
 > upstream refuses to engage at `tp_size != 1`, since its reduced head is a plain matmul rather
 > than a vocab-parallel one. FR-Spec is the general technique.
 
+
+### Serving other languages: 65k draft vocabs
+
+`files/draft_vocab_{es,zh,ja,de,pt,fr,ru}_en_code_65k.txt` — the single-Spark
+recipe's language-extend method (`files/build_draft_vocab_extend.py`, ported
+here) applied to this kit's 47k floor: the 47,149-id file whole as a floor
+(verified in every file), all 400 byte-fallback ids pinned unconditionally,
+then 18,387 ids by frequency over 668 MiB of that language's Wikipedia,
+65,536 rows. Switch with `MTP_DRAFT_VOCAB=files/draft_vocab_<lang>_en_code_65k.txt`.
+
+The 47k floor covers other languages poorly. Measured on 68 MiB of held-out
+(disjoint) Wikipedia per language, 12–20M token occurrences each:
+
+| language | 47k coverage | 65k coverage |
+|---|---|---|
+| Spanish | 63.8% | 99.3% |
+| Chinese | 34.7% | 96.7% |
+| Japanese | 30.0% | 99.7% |
+| German | 60.2% | 99.5% |
+| Portuguese | 65.4% | 99.2% |
+| French | 69.4% | 99.5% |
+| Russian | 31.5% | 99.7% |
+
+Correctness is identical either way (rejection sampling); poor coverage only
+costs speed. The TP=2 cost of a language file, stated honestly: the added
+language ids land mostly in rank 0's id range, so the *slowest* rank's draft
+shard grows from ~0.22 GiB (47k, 97% on rank 0) to 0.23–0.29 GiB (65k)
+against the full 0.57 GiB per-rank head — about 20% of the byte saving at
+the waiting rank. zh Wikipedia alone spans 152k distinct ids, so zh tops out
+at 96.7% even at 65,536 rows.
+
+Wikipedia-only build (no model-output corpus; see the single-Spark README
+section for the rebuild path if acceptance measures low). Watch
+`spec_decode_num_accepted_tokens_per_pos_total` in `/metrics` after switching.
+
+**Measured on this kit** (2026-09-29, one boot per arm through `lmswitch`,
+`.env.sample` profile, medians over 400-token completions, temperature 0,
+thinking off; `accepted/draft` from `/metrics` deltas). Two prompt sets were
+used: the full one (5 prompts × 2 reps) for the first baseline, the es arm and
+the first zh arm, and a trimmed one (3 prompts × 1 rep, dropping the
+mechanical counting and JSON prompts, which draft near-perfectly and flatter
+the baseline) for the rest — so each language is compared **only** against the
+baseline measured with the same set.
+
+**Read the normalized column, not the raw one.** The English control in each
+arm doubles as a per-boot speed check: across ten boots of the same
+configuration it spans 49.4–64.0 tok/s, i.e. ±12% boot-to-boot. Comparing a
+language's tok/s against the English tok/s *of the same boot* divides that out,
+so the column below is the vocabulary's effect rather than the boot's luck.
+Raw is kept alongside for transparency.
+
+| language | 47k tok/s | lang 65k tok/s | raw | **normalized** | 47k acc/draft | lang 65k acc/draft |
+|---|---|---|---|---|---|---|
+| Russian | 24.3 | **40.5** | +67% | **+53%** | 0.39 | **1.55** |
+| Japanese | 25.4 | **39.4** | +55% | **+37%** | 0.45 | **1.34** |
+| Chinese | 24.3 | **32.7** | +35% | **+19%** | 0.45 | **1.14** |
+| Chinese (full set) | 41.5 | **56.4** | +36% | **+39%** | 0.96 | **1.65** |
+| German | 30.4 / 32.8 † | **40.1** † | +27% | **+31…+36%** † | 0.78 / 0.85 | **1.30 / 1.50** |
+| Spanish | 50.7 | **60.5** | +19% | **+20%** | 1.35 | **1.88** |
+| French | 34.0 | **42.3** | +24% | **+10%** | 0.92 | **1.34** |
+| Portuguese | 33.0 | **38.4** | +16% | **+9%** | 0.96 | **1.39** |
+| English (control) | 56.3 | 49.4–64.0 | ~flat | ~flat | 2.12 | 1.98–2.15 |
+
+**German was re-measured with an ABBA protocol** (de-65k / 47k / 47k /
+de-65k, four boots, baseline measured *inside* the same window) because its
+first single-boot cell came from the slowest boot of the whole project. Result:
+**+31…+36% normalized, acceptance 0.81 → 1.40** — the original +3% raw and the
++17% normalized estimate were both too low. The pair is what settles it: the
+two de-65k arms read 29% apart raw (31.10 and 40.13 tok/s) but agree at +31%
+and +36% once each is divided by its own English control, so the disagreement
+was boot speed, not the vocabulary. The two 47k arms agreed to 8% de / 0.7%
+control. † those four cells are the ABBA run, not the first pass; the other
+rows are the first pass and have not been re-run.
+
+**Acceptance is the mechanism, and it needs no normalization**: every one of
+the seven language arms raises accepted tokens per proposal substantially
+(ru 0.39 → 1.55, zh 0.45 → 1.14, ja 0.45 → 1.34, de 0.81 → 1.40,
+pt 0.96 → 1.39, fr 0.92 → 1.34, es 1.35 → 1.88) while the English control sits
+at 1.98–2.15 in every arm. The normalized ordering still tracks baseline
+coverage: the three deepest holes (ru 31.5%, ja 30.0%, zh 34.7% held-out) take
+the three largest gains, and the best-covered (pt 65.4%, fr 69.4%) the
+smallest.
+
+**Caveat on the method.** Normalizing against a control from a *different*
+workload (English prose) assumes the boot's speed difference transfers to the
+language prompts; it is a correction, not a substitute for a clean
+measurement. German now has the clean measurement (ABBA, two arms each side,
+agreements reported above), which is why its caveat is retired and it exceeds
+the single-Spark figure (+18% normalized, +14…+16% raw) rather than matching
+it — at TP=2 the larger recovered headroom shows up more in tok/s. The other
+six rows remain single-boot normalized values and deserve the same treatment
+before being quoted as final. The proper harness change, not in this PR: treat
+the English control as a per-boot validity check and **re-run** any arm whose
+control falls outside the established band.
+
+
 ## YaRN (1M context)
 
 ```bash

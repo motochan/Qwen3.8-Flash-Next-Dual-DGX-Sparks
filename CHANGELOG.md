@@ -2,6 +2,43 @@
 
 Notable changes to this deployment. Format follows [Keep a Changelog](https://keepachangelog.com/1.1.0/).
 
+## 2026-09-28
+
+### Added
+
+- **Language-extended draft vocabularies for es, zh, ja, de, pt, fr, ru** —
+  `files/draft_vocab_<lang>_en_code_65k.txt` (65,536 rows each) and
+  `files/build_draft_vocab_extend.py` (the single-Spark recipe's ES method,
+  ported with a per-shard spread report). Each file: this kit's 47,149-id
+  47k file whole as a floor (verified: all present in every file), all 400
+  byte-fallback ids pinned unconditionally, 18,387 ids added by frequency
+  over 668 MiB of that language's Wikipedia. Switch with
+  `MTP_DRAFT_VOCAB=files/draft_vocab_<lang>_en_code_65k.txt`.
+  Held-out Wikipedia coverage (68 MiB disjoint tail per language):
+  es 63.8→99.3%, zh 34.7→96.7%, ja 30.0→99.7%, de 60.2→99.5%,
+  pt 65.4→99.2%, fr 69.4→99.5%, ru 31.5→99.7%. At TP=2 the slowest rank's
+  draft shard grows ~0.22 → 0.23–0.29 GiB per draft step (the language ids
+  land mostly in rank 0's range); correctness is unchanged either way
+  (rejection sampling). **Measured (2026-09-29, one boot per arm, temp 0,
+  thinking off, accepted/draft from /metrics; each language compared only
+  against the baseline measured with the same prompt set).** The English
+  control spans 49.4–64.0 tok/s across ten boots of the same configuration
+  (±12%), so the quoted figure is **control-normalized** — the language's
+  tok/s against the English tok/s of the same boot — with the raw figure in
+  the README: ru +53% (raw +67%, acc 0.39 → 1.55), ja +37% (+55%, 0.45 →
+  1.34), zh +19% / +39% on the full set (+35% / +36%, 0.45 → 1.14 and
+  0.96 → 1.65), es +20% (+19%, 1.35 → 1.88),
+  fr +10% (+24%, 0.92 → 1.34), pt +9% (+16%, 0.96 → 1.39). English control
+  flat at acc 1.98–2.15. **German re-measured with an ABBA protocol**
+  (de-65k / 47k / 47k / de-65k, baseline inside the same window): **+31…+36%
+  normalized, acceptance 0.81 → 1.40** — its first cell came from the slowest
+  boot of the run (raw +3%, normalized estimate +17%), both too low. The two
+  de-65k arms read 29% apart raw but agree at +31% / +36% normalized, so the
+  disagreement was boot speed; the 47k pair agreed to 8% de / 0.7% control.
+  At TP=2 German now exceeds the single-Spark figure (+18% normalized).
+  The other six rows are single-boot normalized values; see the README
+  method caveat.
+
 ## 2026-09-26
 
 ### Changed

@@ -1,0 +1,16 @@
+# yp-autostart — coordinated restart of yellowpeony on the gb10 TP2 pair after a reboot (2026-09-17)
+[Unit]
+Description=yellowpeony coordinated autostart check (gb10 TP2 pair)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=motochan
+Group=motochan
+WorkingDirectory=/home/motochan/yp-autostart
+ExecStart=/home/motochan/yp-autostart/yp-autostart.sh
+# the kit launch leaves the head memguard (nohup setsid) running; the default
+# KillMode=control-group would kill it when this oneshot finishes
+KillMode=process
+TimeoutStartSec=50min

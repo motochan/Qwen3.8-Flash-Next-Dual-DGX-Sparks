@@ -1,0 +1,55 @@
+name: jamie-ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  shell:
+    runs-on: [self-hosted, homelab, jamie-ci]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: bash -n on every shell script
+        run: |
+          set -euo pipefail
+          fail=0; n=0
+          while IFS= read -r -d '' f; do
+            case "$f" in *.sh) ;; *) head -c 64 "$f" | head -n1 | grep -qE '^#!.*\b(ba)?sh\b' || continue ;; esac
+            n=$((n+1)); bash -n "$f" || { echo "::error file=$f::bash -n failed"; fail=1; }
+          done < <(git ls-files -z)
+          echo "checked $n shell scripts"; exit $fail
+      - name: shellcheck (errors only, if installed)
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null; then echo "shellcheck not installed on runner; skipped"; exit 0; fi
+          git ls-files -z '*.sh' | xargs -0 -r shellcheck -S error
+  python:
+    runs-on: [self-hosted, homelab, jamie-ci]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: py_compile every .py
+        run: |
+          set -euo pipefail
+          git ls-files -z '*.py' | PYTHONDONTWRITEBYTECODE=1 xargs -0 -r python3 -I -c 'import sys,py_compile
+          bad=0
+          for f in sys.argv[1:]:
+              try: py_compile.compile(f, doraise=True, cfile="/dev/null")
+              except py_compile.PyCompileError as e: print(f"::error file={f}::{e.msg}"); bad=1
+          print(f"compiled {len(sys.argv)-1} files"); sys.exit(bad)'
+  jamie-ci:
+    if: always()
+    needs: [shell, python]
+    runs-on: [self-hosted, homelab, jamie-ci]
+    timeout-minutes: 5
+    steps:
+      - name: aggregate
+        run: |
+          echo "shell=${{ needs.shell.result }} python=${{ needs.python.result }}"
+          [ "${{ needs.shell.result }}" = success ] && [ "${{ needs.python.result }}" = success ]

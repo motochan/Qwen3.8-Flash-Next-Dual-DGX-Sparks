@@ -122,6 +122,10 @@ fi
 [[ -n "${OVERRIDE_KV_CACHE_DTYPE:-}" ]] && KV_CACHE_DTYPE="$OVERRIDE_KV_CACHE_DTYPE"
 [[ -n "${OVERRIDE_GPU_MEMORY_UTILIZATION:-}" ]] && GPU_MEMORY_UTILIZATION="$OVERRIDE_GPU_MEMORY_UTILIZATION"
 V030="${V030:-false}"
+# vLLM 0.35 lane (start-v035.sh): rides the 0.30 lane (qwen4_exp model tree,
+# no PLE/modelopt/block-drop overlays) plus the 0.35 deltas below.
+V035="${V035:-false}"
+[[ "$V035" == "true" ]] && V030=true
 SKIP_PLE_PATCH="${SKIP_PLE_PATCH:-false}"
 # FP8-dense hybrid checkpoint (NVFP4 experts + FP8 per-channel dense projections,
 # built by files/fp8dense/make_fp8_dense_checkpoint.py). Needs the vLLM overlay
@@ -551,6 +555,14 @@ fi
 #     files/qsa_gb10/qsa.py -> QSA launch-profile override (only with QSA_PROFILE != stock)
 # ---------------------------------------------------------------------------
 VLLM_PKG=/usr/local/lib/python3.12/dist-packages/vllm
+# 0.35 images ship Python 3.14. Extracted originals are cached per lane so a
+# 0.30 extract is never patched as if it were 0.35 (extract_from_image skips
+# files that already exist).
+LANE_TAG=v030
+if [[ "$V035" == "true" ]]; then
+    VLLM_PKG=/usr/local/lib/python3.14/dist-packages/vllm
+    LANE_TAG=v035
+fi
 OVERLAY_MOUNTS=()        # head-side "-v host:container:ro"
 OVERLAY_FILES=()         # host files to scp to the worker (/tmp/vllm-overlay/<name>)
 OVERLAY_ENV=()
@@ -612,7 +624,9 @@ fi
 if $DO_LAUNCH && [[ "$V030" == "true" ]]; then
     [[ "$FP8_DENSE" == "true" ]] && err "V030: FP8_DENSE is not supported on the vLLM 0.30 lane."
     [[ "$QSA_PROFILE" == "stock" ]] || err "V030: QSA_PROFILE=$QSA_PROFILE is not supported on the vLLM 0.30 lane."
-    if [[ "$KV_CACHE_DTYPE" == fp8* ]]; then
+    if [[ "$KV_CACHE_DTYPE" == fp8* && "$V035" == "true" ]]; then
+        info "fp8 KV: native in vLLM 0.35 (vllm#55557), no QSA overlay"
+    elif [[ "$KV_CACHE_DTYPE" == fp8* ]]; then
         mkdir -p "$SCRIPT_DIR/files/v030_fp8kv/orig/ops"
         extract_from_image "$VLLM_PKG/models/qwen4_exp/nvidia/qsa.py" "$SCRIPT_DIR/files/v030_fp8kv/orig/qsa.py"
         extract_from_image "$VLLM_PKG/models/qwen4_exp/nvidia/ops/qsa.py" "$SCRIPT_DIR/files/v030_fp8kv/orig/ops/qsa.py"
@@ -631,9 +645,11 @@ if $DO_LAUNCH && [[ -n "$MTP_DRAFT_VOCAB" && "$V030" == "true" ]]; then
     [[ "$MTP_NUM_SPECULATIVE_TOKENS" == "0" ]] && err "MTP_DRAFT_VOCAB is set but MTP_NUM_SPECULATIVE_TOKENS=0 - nothing drafts."
     [[ -f "$MTP_DRAFT_VOCAB" ]] || err "MTP_DRAFT_VOCAB file not found: $MTP_DRAFT_VOCAB"
     extract_from_image "$VLLM_PKG/models/qwen4_exp/nvidia/mtp.py" \
-                       "$SCRIPT_DIR/files/mtp_v030_patched.py.orig"
-    python3 "$SCRIPT_DIR/files/patch_mtp_draft_vocab_v030.py" || err "patch_mtp_draft_vocab_v030.py failed"
-    add_overlay "$SCRIPT_DIR/files/mtp_v030_patched.py" \
+                       "$SCRIPT_DIR/files/mtp_${LANE_TAG}_patched.py.orig"
+    python3 "$SCRIPT_DIR/files/patch_mtp_draft_vocab_v030.py" \
+        "$SCRIPT_DIR/files/mtp_${LANE_TAG}_patched.py.orig" "$SCRIPT_DIR/files/mtp_${LANE_TAG}_patched.py" \
+        || err "patch_mtp_draft_vocab_v030.py failed"
+    add_overlay "$SCRIPT_DIR/files/mtp_${LANE_TAG}_patched.py" \
                 "$VLLM_PKG/models/qwen4_exp/nvidia/mtp.py"
     add_overlay "$MTP_DRAFT_VOCAB" "/etc/vllm-draft-vocab.txt"
     OVERLAY_ENV+=("-e VLLM_MTP_DRAFT_VOCAB=/etc/vllm-draft-vocab.txt")
@@ -908,7 +924,9 @@ if $DO_LAUNCH; then
     # JSON args: use printf to build properly quoted strings for the heredoc
     if [[ "$MTP_NUM_SPECULATIVE_TOKENS" -gt 0 ]]; then
         _SPEC_EXTRA=""
-        [[ "$MTP_DISABLE_BLOCK_DROP" == "1" ]] && _SPEC_EXTRA+=',"disable_eagle_block_drop":true'
+        # disable_eagle_block_drop exists only via the files/block_drop overlay,
+        # which the 0.30/0.35 lanes do not apply; stock SpeculativeConfig rejects it.
+        [[ "$MTP_DISABLE_BLOCK_DROP" == "1" && "$V030" != "true" ]] && _SPEC_EXTRA+=',"disable_eagle_block_drop":true'
         [[ "$MTP_INDEX_SHARE" == "true" ]] && _SPEC_EXTRA+=',"index_share_for_mtp_iteration":true'
         if [[ -n "$MTP_DRAFT_VOCAB" ]]; then
             # get_top_tokens (added by patch_mtp_draft_vocab.py) is only reached

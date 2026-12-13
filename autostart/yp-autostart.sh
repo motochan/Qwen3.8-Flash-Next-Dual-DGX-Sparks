@@ -40,7 +40,7 @@ POLL_SECONDS=1500   # 25 min
 FN_START_SETTLE=8   # qwen38fn: seconds to confirm `docker start vllm-fn` actually stuck
 # qwen38fn lane switch (2026-12-13): the active lane is vLLM 0.35. `echo default > $DIR/lane`
 # (or YP_QWEN_LANE=default) restores the old .env-IMAGE path via ./start.sh.
-QWEN_LANE="${YP_QWEN_LANE:-$(tr -d '[:space:]' <"$DIR/lane" 2>/dev/null || true)}"
+QWEN_LANE="${YP_QWEN_LANE:-$( { tr -d "[:space:]" <"$DIR/lane"; } 2>/dev/null || true)}"
 case "${QWEN_LANE:-v035}" in
     v035) QWEN_LAUNCH=./start-v035.sh ;;
     default) QWEN_LAUNCH=./start.sh ;;

@@ -7,8 +7,8 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ORIG = os.path.join(HERE, "mtp_v030_patched.py.orig")
-OUT = os.path.join(HERE, "mtp_v030_patched.py")
+ORIG = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "mtp_v030_patched.py.orig")
+OUT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "mtp_v030_patched.py")
 
 
 def _blocks():
@@ -40,6 +40,13 @@ def main() -> None:
          "        _attach_draft_vocab(self)\n"
          "        return loaded\n"),
     ]
+    # vLLM 0.35 mtp.py no longer imports get_pp_group; anchor the extra
+    # imports on the IntermediateTensors import instead.
+    if src.count(edits[1][0]) == 0 and src.count("from vllm.sequence import IntermediateTensors\n") == 1:
+        edits[1] = ("from vllm.sequence import IntermediateTensors\n",
+                    "from vllm.sequence import IntermediateTensors\n"
+                    "from vllm.distributed.communication_op import tensor_model_parallel_all_gather\n"
+                    "from vllm.logger import init_logger\n")
     for i, (old, new) in enumerate(edits):
         count = src.count(old)
         if count != 1:

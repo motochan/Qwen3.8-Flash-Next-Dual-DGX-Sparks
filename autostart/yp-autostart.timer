@@ -1,0 +1,11 @@
+# yp-autostart — fires the check after boot and every 2 min (2026-09-17)
+[Unit]
+Description=yellowpeony coordinated autostart timer
+
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=2min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

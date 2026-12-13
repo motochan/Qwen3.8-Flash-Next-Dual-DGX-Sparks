@@ -37,10 +37,10 @@ jobs:
       - name: py_compile every .py
         run: |
           set -euo pipefail
-          git ls-files -z '*.py' | PYTHONDONTWRITEBYTECODE=1 xargs -0 -r python3 -I -c 'import sys,py_compile
+          git ls-files -z '*.py' | PYTHONDONTWRITEBYTECODE=1 xargs -0 -r python3 -I -c 'import sys,py_compile,tempfile,os
           bad=0
           for f in sys.argv[1:]:
-              try: py_compile.compile(f, doraise=True, cfile="/dev/null")
+              try: py_compile.compile(f, doraise=True, cfile=os.path.join(tempfile.gettempdir(), "jci_pyc"))
               except py_compile.PyCompileError as e: print(f"::error file={f}::{e.msg}"); bad=1
           print(f"compiled {len(sys.argv)-1} files"); sys.exit(bad)'
   jamie-ci:

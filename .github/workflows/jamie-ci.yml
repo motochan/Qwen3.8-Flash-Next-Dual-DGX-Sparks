@@ -51,7 +51,8 @@ jobs:
           python3 -m venv "$venv"; py="$venv/bin/python"
           "$py" -m pip install --no-cache-dir -q pytest
           [ -f requirements-ci.txt ] && "$py" -m pip install --no-cache-dir -q -r requirements-ci.txt
-          "$py" -m pytest -q tests files
+          # These 3 import torch/vllm (GPU stack, runs on the DGX Sparks only); the CPU runner cannot import them.
+          "$py" -m pytest -q tests files --ignore=tests/test_determinism_patch.py --ignore=files/fp8dense/test_quant_config_resolution.py --ignore=files/test_draft_vocab.py
   jamie-ci:
     if: always()
     needs: [shell, python]

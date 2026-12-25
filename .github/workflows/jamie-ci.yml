@@ -29,7 +29,7 @@ jobs:
           git ls-files -z '*.sh' | xargs -0 -r shellcheck -S error
   python:
     runs-on: [self-hosted, homelab, jamie-ci]
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -43,6 +43,16 @@ jobs:
               try: py_compile.compile(f, doraise=True, cfile=os.path.join(tempfile.gettempdir(), "jci_pyc"))
               except py_compile.PyCompileError as e: print(f"::error file={f}::{e.msg}"); bad=1
           print(f"compiled {len(sys.argv)-1} files"); sys.exit(bad)'
+      - name: pytest (CPU-only unit tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          venv="$(mktemp -d "$RUNNER_TEMP/venv.XXXXXX")"; trap 'rm -rf "$venv"' EXIT
+          python3 -m venv "$venv"; py="$venv/bin/python"
+          "$py" -m pip install --no-cache-dir -q pytest
+          [ -f requirements-ci.txt ] && "$py" -m pip install --no-cache-dir -q -r requirements-ci.txt
+          # These 3 import torch/vllm (GPU stack, runs on the DGX Sparks only); the CPU runner cannot import them.
+          "$py" -m pytest -q tests files --ignore=tests/test_determinism_patch.py --ignore=files/fp8dense/test_quant_config_resolution.py --ignore=files/test_draft_vocab.py
   jamie-ci:
     if: always()
     needs: [shell, python]

@@ -29,9 +29,6 @@ jobs:
           git ls-files -z '*.sh' | xargs -0 -r shellcheck -S error
   python:
     runs-on: [self-hosted, homelab, jamie-ci]
-    permissions:
-      contents: read
-      actions: read   # coverage policy reads main's last green run log (baseline)
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -67,14 +64,7 @@ jobs:
           python3 -m coverage xml -q -o coverage.xml 2>/dev/null || echo 'no coverage data (reporting only)'
           t="$RUNNER_TEMP/test.log"
           echo "skipped tests: $( { grep -oE '^(# |ℹ )skipped [0-9]+' "$t" | grep -oE '[0-9]+$'; grep -oE 'skipped=[0-9]+' "$t" | cut -d= -f2; grep -oE '[0-9]+ skipped' "$t" | cut -d' ' -f1; } | awk '{s+=$1} END {print s+0}')"
-      # Shared coverage policy (James 82972): WARN until blocking_from in jamie-harness config/coverage-policy.yaml.
-      - name: Coverage policy
-        if: always()
-        uses: motochan/jamie-harness/.github/actions/coverage-policy@main
-        with:
-          report: coverage.xml
-          log: ${{ runner.temp }}/test.log
-          token: ${{ github.token }}
+      # Shared coverage policy step not used here: public/sanitized repo cannot reference the private harness action.
   jamie-ci:
     if: always()
     needs: [shell, python]

@@ -29,6 +29,9 @@ jobs:
           git ls-files -z '*.sh' | xargs -0 -r shellcheck -S error
   python:
     runs-on: [self-hosted, homelab, jamie-ci]
+    permissions:
+      contents: read
+      actions: read   # coverage policy reads main's last green run log (baseline)
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -43,16 +46,35 @@ jobs:
               try: py_compile.compile(f, doraise=True, cfile=os.path.join(tempfile.gettempdir(), "jci_pyc"))
               except py_compile.PyCompileError as e: print(f"::error file={f}::{e.msg}"); bad=1
           print(f"compiled {len(sys.argv)-1} files"); sys.exit(bad)'
-      - name: pytest (CPU-only unit tests)
+      # Coverage, reporting only (James 82967): measured on this same test run, no re-run, no threshold here.
+      - name: pytest (CPU-only unit tests) (with coverage)
         shell: bash
         run: |
-          set -euo pipefail
-          venv="$(mktemp -d "$RUNNER_TEMP/venv.XXXXXX")"; trap 'rm -rf "$venv"' EXIT
-          python3 -m venv "$venv"; py="$venv/bin/python"
-          "$py" -m pip install --no-cache-dir -q pytest
-          [ -f requirements-ci.txt ] && "$py" -m pip install --no-cache-dir -q -r requirements-ci.txt
-          # These 3 import torch/vllm (GPU stack, runs on the DGX Sparks only); the CPU runner cannot import them.
-          "$py" -m pytest -q tests files --ignore=tests/test_determinism_patch.py --ignore=files/fp8dense/test_quant_config_resolution.py --ignore=files/test_draft_vocab.py
+          set -o pipefail
+          {
+            set -euo pipefail
+            venv="$(mktemp -d "$RUNNER_TEMP/venv.XXXXXX")"; trap 'rm -rf "$venv"' EXIT
+            python3 -m venv "$venv"; py="$venv/bin/python"
+            "$py" -m pip install --no-cache-dir -q pytest pytest-cov==6.0.0
+            [ -f requirements-ci.txt ] && "$py" -m pip install --no-cache-dir -q -r requirements-ci.txt
+            # These 3 import torch/vllm (GPU stack, runs on the DGX Sparks only); the CPU runner cannot import them.
+            "$py" -m pytest -q --cov=. --cov-report=term --cov-report=xml tests files --ignore=tests/test_determinism_patch.py --ignore=files/fp8dense/test_quant_config_resolution.py --ignore=files/test_draft_vocab.py
+          } 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Coverage report (reporting only)
+        if: always()
+        run: |
+          python3 -m coverage report 2>/dev/null | tail -1 || true
+          python3 -m coverage xml -q -o coverage.xml 2>/dev/null || echo 'no coverage data (reporting only)'
+          t="$RUNNER_TEMP/test.log"
+          echo "skipped tests: $( { grep -oE '^(# |ℹ )skipped [0-9]+' "$t" | grep -oE '[0-9]+$'; grep -oE 'skipped=[0-9]+' "$t" | cut -d= -f2; grep -oE '[0-9]+ skipped' "$t" | cut -d' ' -f1; } | awk '{s+=$1} END {print s+0}')"
+      # Shared coverage policy (James 82972): WARN until blocking_from in jamie-harness config/coverage-policy.yaml.
+      - name: Coverage policy
+        if: always()
+        uses: motochan/jamie-harness/.github/actions/coverage-policy@main
+        with:
+          report: coverage.xml
+          log: ${{ runner.temp }}/test.log
+          token: ${{ github.token }}
   jamie-ci:
     if: always()
     needs: [shell, python]
